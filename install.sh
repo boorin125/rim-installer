@@ -1,4 +1,4 @@
-﻿#!/bin/bash
+#!/bin/bash
 # ════════════════════════════════════════════════════════════
 #  RIM System — One-Click Installer (Docker Image)
 #  Pull pre-built images จาก Docker Hub + setup อัตโนมัติ
@@ -36,7 +36,7 @@ if [ "$EUID" -eq 0 ]; then
   SUDO=""
 else
   if ! sudo -n true 2>/dev/null; then
-    echo -e "${YELLOW}Script นี้ต้องการ sudo สำหรับ SSL Certificate${NC}"
+    echo -e "${YELLOW}Script นี้ต้องการ sudo สำหรับติดตั้ง Docker และ SSL Certificate${NC}"
     echo -e "${YELLOW}กรุณาใส่รหัสผ่าน sudo:${NC}"
     sudo true || { echo -e "${RED}❌ sudo ไม่สำเร็จ${NC}"; exit 1; }
   fi
@@ -61,16 +61,51 @@ echo ""
 # ── [1/5] ตรวจสอบ Docker ──────────────────────
 echo -e "${YELLOW}[1/5] ตรวจสอบ Docker...${NC}"
 if ! command -v docker &>/dev/null; then
-  echo -e "${RED}❌ ไม่พบ Docker กรุณาติดตั้งก่อน:${NC}"
-  echo "   https://docs.docker.com/engine/install/"
+  echo -e "${YELLOW}  เครื่องนี้ยังไม่มี Docker (จำเป็นสำหรับ RIM)${NC}"
+  read -rp "  ติดตั้ง Docker ให้เลยไหม? [Y/n]: " INSTALL_DOCKER
+  if [[ "${INSTALL_DOCKER:-y}" =~ ^[Nn] ]]; then
+    echo "  ติดตั้งเองแล้วรัน installer ใหม่: https://docs.docker.com/engine/install/"
+    exit 1
+  fi
+  echo -e "${YELLOW}→ ติดตั้ง Docker จาก get.docker.com (ประมาณ 1-3 นาที)...${NC}"
+  DOCKER_SCRIPT=$(mktemp)
+  DOCKER_LOG=$(mktemp)
+  if ! curl -fsSL https://get.docker.com -o "$DOCKER_SCRIPT" || ! $SUDO sh "$DOCKER_SCRIPT" >"$DOCKER_LOG" 2>&1; then
+    tail -n 15 "$DOCKER_LOG"
+    echo -e "${RED}❌ ติดตั้ง Docker ไม่สำเร็จ (log เต็ม: ${DOCKER_LOG})${NC}"
+    echo "   ติดตั้งเองแล้วรัน installer ใหม่: https://docs.docker.com/engine/install/"
+    exit 1
+  fi
+  rm -f "$DOCKER_SCRIPT" "$DOCKER_LOG"
+  echo -e "${GREEN}✅ ติดตั้ง Docker แล้ว${NC}"
+fi
+
+# Docker installed but not running (e.g. RHEL family does not start it after install)
+if command -v systemctl &>/dev/null && ! systemctl is-active --quiet docker; then
+  $SUDO systemctl enable --now docker || true
+fi
+
+# A normal user needs the docker group. Membership only applies to new logins, so restart
+# this script inside the group (sg) instead of asking the customer to log out and in.
+if ! docker info &>/dev/null; then
+  if [ -n "$SUDO" ] && [ -z "${RIM_DOCKER_GROUP:-}" ] && $SUDO docker info &>/dev/null && command -v sg &>/dev/null; then
+    echo -e "${YELLOW}→ ให้สิทธิ์ผู้ใช้ $(id -un) ใช้งาน Docker...${NC}"
+    $SUDO usermod -aG docker "$(id -un)"
+    export RIM_DOCKER_GROUP=1
+    exec sg docker -c "bash $(printf '%q' "$(readlink -f "$0")")"
+  fi
+  echo -e "${RED}❌ เรียกใช้ Docker ไม่ได้${NC}"
+  echo "   ตรวจว่า Docker ทำงานอยู่: sudo systemctl status docker"
+  echo "   แล้วออกจากระบบ เข้าใหม่ และรัน installer อีกครั้ง"
   exit 1
 fi
 
 COMPOSE_CMD="docker compose"
-if ! docker compose version &>/dev/null 2>&1; then
+if ! docker compose version &>/dev/null; then
   COMPOSE_CMD="docker-compose"
   if ! command -v docker-compose &>/dev/null; then
     echo -e "${RED}❌ ไม่พบ Docker Compose${NC}"
+    echo "   ติดตั้งแล้วรัน installer ใหม่: https://docs.docker.com/compose/install/linux/"
     exit 1
   fi
 fi
@@ -125,12 +160,17 @@ fi
 
 # DB Password
 echo -e "${BOLD}รหัสผ่าน Database:${NC}"
-echo "  (ตั้งรหัสผ่านแข็งแรงอย่างน้อย 8 ตัวอักษร)"
+echo "  (อย่างน้อย 8 ตัว ใช้ได้เฉพาะ a-z A-Z 0-9 . _ -)"
 while true; do
   read -rsp "  Password: " DB_PASSWORD
   echo ""
   read -rsp "  ยืนยัน Password: " DB_PASSWORD2
   echo ""
+  # The password goes into DATABASE_URL and .env: characters such as @ / : # $ would break them
+  if [[ ! "$DB_PASSWORD" =~ ^[A-Za-z0-9._-]*$ ]]; then
+    echo -e "${RED}  ใช้ได้เฉพาะ a-z A-Z 0-9 . _ - เท่านั้น${NC}"
+    continue
+  fi
   if [ "$DB_PASSWORD" = "$DB_PASSWORD2" ] && [ ${#DB_PASSWORD} -ge 8 ]; then
     break
   fi
@@ -161,8 +201,9 @@ fi
 # ── License ───────────────────────────────────
 # A new install runs a 30-day trial. Activate the License Key from the vendor (or import a .lic
 # file on a server without internet) under Settings › Info › License.
-# LICENSE_SERVER_URL = License Server for online activation + the daily check (empty = offline).
-LICENSE_SERVER_URL=${LICENSE_SERVER_URL:-}
+# LICENSE_SERVER_URL = License Server for online activation + the daily check.
+# Server without internet: run with LICENSE_SERVER_URL= (set but empty = offline).
+LICENSE_SERVER_URL=${LICENSE_SERVER_URL-https://license.meorastone.com}
 echo ""
 
 # ── Docker images ──────────────────────────────
@@ -518,6 +559,9 @@ if [ "$CHANNEL" = "latest" ]; then
 fi
 echo ""
 echo -e "  คำสั่งที่ใช้บ่อย:"
+if [ -n "${RIM_DOCKER_GROUP:-}" ]; then
+  echo -e "    ${YELLOW}(ออกจากระบบแล้วเข้าใหม่ 1 ครั้งก่อน จึงจะใช้คำสั่ง docker ด้านล่างได้)${NC}"
+fi
 echo -e "    ดู status  : ${YELLOW}${COMPOSE_CMD} ps${NC}"
 echo -e "    ดู logs    : ${YELLOW}${COMPOSE_CMD} logs -f${NC}"
 echo -e "    หยุดระบบ   : ${YELLOW}${COMPOSE_CMD} down${NC}"

@@ -246,6 +246,10 @@ if [ -z "$VAPID_PUBLIC_KEY" ]; then
   exit 1
 fi
 
+# .env holds the DB password and JWT secret: only the installing user may read it. Set before writing;
+# the updater rewrites the file in place and its backup copies keep this mode.
+touch .env
+chmod 600 .env
 cat > .env << EOF
 APP_URL=${APP_URL}
 RIM_VERSION=${RIM_VERSION}
